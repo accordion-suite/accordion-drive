@@ -18,9 +18,10 @@ fn hidden(reply: &Reply) -> bool {
         && serde_json::from_slice::<Value>(&reply.body).is_ok_and(|json| json["error"] == HIDDEN)
 }
 
-/// Alex's files: a "Holiday" folder shared with Sam as an editor and Kim
-/// as a viewer, with a photo that has two versions, and a deleted file. Lee
-/// has no access, and "Private" is Alex's alone.
+/// Alex's files: a "Holiday" folder shared with Sam as an editor, Kim as a
+/// viewer, Ray as a commenter, and a group with Gil in it as viewers, with a
+/// photo that has two versions, and a deleted file. Lee has no access, and
+/// "Private" is Alex's alone.
 struct Fixture {
     top: String,
     holiday: String,
@@ -31,6 +32,8 @@ struct Fixture {
     upload: String,
     kim: String,
     lee: String,
+    /// The group with Gil in it.
+    group: String,
     /// A link Alex made to the holiday folder.
     link: String,
 }
@@ -115,6 +118,22 @@ async fn files(server: &Server, n: usize) -> Fixture {
             StatusCode::OK
         );
     }
+    let group = server
+        .identity
+        .make_group(&format!("Kids {n}"), &[server.gil.id])
+        .await
+        .unwrap()
+        .id
+        .to_string();
+    let shared = server
+        .api(
+            alex,
+            "PUT",
+            &format!("/items/{holiday}/group-shares/{group}"),
+            Some(json!({ "level": "viewer" })),
+        )
+        .await;
+    assert_eq!(shared.status, StatusCode::OK, "{}", shared.text());
     let link = server
         .api(
             alex,
@@ -131,6 +150,7 @@ async fn files(server: &Server, n: usize) -> Fixture {
         link,
         kim: server.kim.id.to_string(),
         lee: server.lee.id.to_string(),
+        group,
         top,
         holiday,
         private,
@@ -335,6 +355,23 @@ fn cases() -> Vec<Case> {
             "/items/{}/shares",
             f.holiday
         )),
+        case!("GET", "/items/{id}/group-shares", Owner, |f| format!(
+            "/items/{}/group-shares",
+            f.holiday
+        )),
+        case!(
+            "PUT",
+            "/items/{id}/group-shares/{group}",
+            Owner,
+            |f| format!("/items/{}/group-shares/{}", f.holiday, f.group),
+            Some(json!({ "level": "editor" }))
+        ),
+        case!(
+            "DELETE",
+            "/items/{id}/group-shares/{group}",
+            Owner,
+            |f| format!("/items/{}/group-shares/{}", f.holiday, f.group)
+        ),
         case!("GET", "/items/{id}/links", Editor, |f| format!(
             "/items/{}/links",
             f.holiday
@@ -506,6 +543,8 @@ async fn every_address_checks_access() {
             // Drive has no comments, so a commenter may do what a viewer
             // may.
             ("ray", &server.ray, Some(Needs::Viewer)),
+            // A viewer through a group.
+            ("gil", &server.gil, Some(Needs::Viewer)),
             ("sam", &server.sam, Some(Needs::Editor)),
             ("alex", &server.alex, Some(Needs::OwnerAlone)),
         ];
@@ -709,6 +748,103 @@ async fn shares_and_lists_whats_shared() {
         .api(&s.kim, "GET", &format!("/items/{}", f.photo), None)
         .await;
     assert!(hidden(&reply));
+}
+
+#[tokio::test]
+async fn shares_with_a_group() {
+    let s = &start().await;
+    let f = files(s, 0).await;
+
+    // Alex sees the group, its members, and its level.
+    let groups = s
+        .api(
+            &s.alex,
+            "GET",
+            &format!("/items/{}/group-shares", f.holiday),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["group"], f.group.as_str());
+    assert_eq!(groups[0]["name"], "Kids 0");
+    assert_eq!(groups[0]["everyone"], false);
+    assert_eq!(groups[0]["members"], json!([s.gil.id]));
+    assert_eq!(groups[0]["level"], "viewer");
+
+    // Gil's Shared with me names the group.
+    let shared = s.api(&s.gil, "GET", "/shared", None).await.json();
+    assert_eq!(shared[0]["name"], "Holiday 0");
+    assert_eq!(shared[0]["group"], "Kids 0");
+    assert_eq!(shared[0]["access"], "viewer");
+    let kims = s.api(&s.kim, "GET", "/shared", None).await.json();
+    assert_eq!(kims[0]["group"], Value::Null);
+
+    // Alex's Shared by me lists it.
+    let out = s.api(&s.alex, "GET", "/shared-by-me", None).await.json();
+    assert_eq!(out[0]["shared_with_groups"][0]["name"], "Kids 0");
+
+    // Changing the level reaches Gil.
+    let reply = s
+        .api(
+            &s.alex,
+            "PUT",
+            &format!("/items/{}/group-shares/{}", f.holiday, f.group),
+            Some(json!({ "level": "editor" })),
+        )
+        .await;
+    assert_eq!(reply.json()["level"], "editor");
+    let made = put_file(s, &s.gil, &f.holiday, "gil.txt", "hi").await;
+    assert!(made.status.is_success(), "{}", made.text());
+
+    // A group that doesn't exist, and someone else's group share, are
+    // refused.
+    let missing = s
+        .api(
+            &s.alex,
+            "PUT",
+            &format!(
+                "/items/{}/group-shares/{}",
+                f.holiday,
+                accordion_types::GroupId::generate()
+            ),
+            Some(json!({ "level": "viewer" })),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // Leaving the group takes it away.
+    s.identity
+        .set_group_members(f.group.parse().unwrap(), &[])
+        .await
+        .unwrap();
+    assert!(hidden(
+        &s.api(&s.gil, "GET", &format!("/items/{}", f.holiday), None)
+            .await
+    ));
+    assert_eq!(
+        s.api(&s.gil, "GET", "/shared", None).await.json(),
+        json!([])
+    );
+
+    // Stop sharing removes groups' shares too.
+    s.identity
+        .set_group_members(f.group.parse().unwrap(), &[s.gil.id])
+        .await
+        .unwrap();
+    let reply = s
+        .api(
+            &s.alex,
+            "DELETE",
+            &format!("/items/{}/shares", f.holiday),
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        s.api(&s.gil, "GET", "/shared", None).await.json(),
+        json!([])
+    );
 }
 
 #[tokio::test]

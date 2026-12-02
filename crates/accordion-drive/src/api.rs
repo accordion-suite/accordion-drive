@@ -80,6 +80,11 @@ pub(crate) fn routes(state: DriveState) -> Router {
             "/items/{id}/shares/{user}",
             put(sharing::share).delete(sharing::unshare),
         )
+        .route("/items/{id}/group-shares", get(sharing::group_shares))
+        .route(
+            "/items/{id}/group-shares/{group}",
+            put(sharing::share_with_group).delete(sharing::unshare_group),
+        )
         .route("/items/{id}/activity", get(activity::activity))
         .route(
             "/notifications",

@@ -45,6 +45,9 @@ pub struct Server {
     pub kim: Person,
     pub lee: Person,
     pub ray: Person,
+    /// One more, who reaches what's shared with a group they're in.
+    pub gil: Person,
+    pub identity: Identity,
 }
 
 pub struct Person {
@@ -182,6 +185,8 @@ pub async fn start() -> Server {
         kim: person(&identity, "kim").await,
         lee: person(&identity, "lee").await,
         ray: person(&identity, "ray").await,
+        gil: person(&identity, "gil").await,
+        identity,
         _dir: dir,
         _stop: stop,
         router,
