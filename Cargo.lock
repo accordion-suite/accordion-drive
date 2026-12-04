@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "accordion-core"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#557052fecc30c2abda433248dacdd9c4b89e8cd3"
+source = "git+https://github.com/accordion-suite/accordion-core#30fd30f185e6af54be57470d8f16b42fbc42d902"
 dependencies = [
  "accordion-sandbox",
  "accordion-types",
@@ -64,7 +64,7 @@ dependencies = [
 [[package]]
 name = "accordion-module"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#557052fecc30c2abda433248dacdd9c4b89e8cd3"
+source = "git+https://github.com/accordion-suite/accordion-core#30fd30f185e6af54be57470d8f16b42fbc42d902"
 dependencies = [
  "accordion-core",
  "accordion-types",
@@ -78,7 +78,7 @@ dependencies = [
 [[package]]
 name = "accordion-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#557052fecc30c2abda433248dacdd9c4b89e8cd3"
+source = "git+https://github.com/accordion-suite/accordion-core#30fd30f185e6af54be57470d8f16b42fbc42d902"
 dependencies = [
  "landlock",
  "libc",
@@ -91,7 +91,7 @@ dependencies = [
 [[package]]
 name = "accordion-sync"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#557052fecc30c2abda433248dacdd9c4b89e8cd3"
+source = "git+https://github.com/accordion-suite/accordion-core#30fd30f185e6af54be57470d8f16b42fbc42d902"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -113,13 +113,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "unicode-normalization",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "accordion-types"
 version = "0.1.0"
-source = "git+https://github.com/accordion-suite/accordion-core#557052fecc30c2abda433248dacdd9c4b89e8cd3"
+source = "git+https://github.com/accordion-suite/accordion-core#30fd30f185e6af54be57470d8f16b42fbc42d902"
 dependencies = [
  "serde",
  "uuid",
