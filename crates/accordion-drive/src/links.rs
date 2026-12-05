@@ -435,8 +435,7 @@ impl DriveState {
         self.link_origin.borrow().clone().ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
-                "Link sharing is off, so links can't reach anyone yet. Ask your admin to turn it \
-                 on.",
+                "Link sharing is off. Ask your admin to turn it on.",
             )
         })
     }

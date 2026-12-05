@@ -472,8 +472,7 @@ fn space_error(err: storage::Error, owner: UserId, me: UserId) -> ApiError {
     match err {
         storage::Error::QuotaFull if owner != me => ApiError::new(
             StatusCode::INSUFFICIENT_STORAGE,
-            "The owner of this folder is out of space, so it can't take more files. Ask them \
-             to free up some space.",
+            "The folder's owner is out of space. Ask them to free some up.",
         ),
         err => err.into(),
     }

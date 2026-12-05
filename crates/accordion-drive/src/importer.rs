@@ -116,9 +116,9 @@ impl DriveImporter {
                 }
                 importing.report(
                     SHARED_WITH_YOU,
-                    "Takeout leaves out files other people shared with you, and the files \
-                     shortcuts point to. To keep them, open **Shared with me** in Google Drive, \
-                     select them, then select **Download**.",
+                    "Takeout leaves out files shared with you and the files shortcuts point to. To \
+                     keep them, select them in Google Drive's **Shared with me**, then select \
+                     **Download**.",
                 );
                 return Ok(Some(root));
             }

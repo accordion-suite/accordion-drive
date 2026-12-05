@@ -200,7 +200,7 @@ impl DriveState {
                 StatusCode::FORBIDDEN,
                 match needed {
                     Access::Owner => "Only the owner can do that.",
-                    _ => "You can view this, but not change it. Ask its owner for edit access.",
+                    _ => "You can only view this. Ask its owner for edit access.",
                 },
             ));
         }
