@@ -37,6 +37,8 @@ struct Fixture {
     group: String,
     /// A link Alex made to the holiday folder.
     link: String,
+    /// A folder Alex offered to Kim, made only for the cases that need it.
+    gift: String,
 }
 
 fn id(reply: Reply) -> String {
@@ -69,6 +71,43 @@ async fn share(server: &Server, item: &str, with: &Person, level: &str) -> Reply
             Some(json!({ "level": level })),
         )
         .await
+}
+
+/// A folder in Alex's My Drive shared with everyone in the holiday
+/// fixture, as `files` shares it, and offered to Kim.
+async fn gift(server: &Server, n: usize) -> String {
+    let alex = &server.alex;
+    let top = id(server.api(alex, "GET", "/top", None).await);
+    let gift = id(server
+        .api(
+            alex,
+            "POST",
+            &format!("/items/{top}/children"),
+            Some(json!({ "name": format!("Gift {n}") })),
+        )
+        .await);
+    for (person, level) in [
+        (&server.sam, "editor"),
+        (&server.kim, "viewer"),
+        (&server.ray, "commenter"),
+        (&server.gil, "viewer"),
+        (&server.max, "manager"),
+    ] {
+        assert_eq!(
+            share(server, &gift, person, level).await.status,
+            StatusCode::OK
+        );
+    }
+    let offered = server
+        .api(
+            alex,
+            "PUT",
+            &format!("/items/{gift}/transfer"),
+            Some(json!({ "to": server.kim.id })),
+        )
+        .await;
+    assert_eq!(offered.status, StatusCode::OK, "{}", offered.text());
+    gift
 }
 
 /// Alex's files for one test, in folders named with `n` so that tests
@@ -150,6 +189,7 @@ async fn files(server: &Server, n: usize) -> Fixture {
         .to_owned();
     Fixture {
         link,
+        gift: String::new(),
         kim: server.kim.id.to_string(),
         lee: server.lee.id.to_string(),
         group,
@@ -181,6 +221,9 @@ enum Needs {
     Own,
     /// Admins, which nobody here is.
     Admin,
+    /// Only the person an item is offered to, here Kim. Others who can open
+    /// it hear there's no offer, and others can't see it.
+    Offered,
 }
 
 struct Case {
@@ -423,6 +466,52 @@ fn cases() -> Vec<Case> {
             |f| "/notifications/remove".into(),
             Some(json!({ "ids": [] }))
         ),
+        // The owner and whoever it's offered to see the offer; anyone else
+        // who can open it sees none.
+        case!("GET", "/items/{id}/transfer", Viewer, |f| format!(
+            "/items/{}/transfer",
+            f.holiday
+        )),
+        case!(
+            "PUT",
+            "/items/{id}/transfer",
+            Owner,
+            |f| format!("/items/{}/transfer", f.holiday),
+            Some(json!({ "to": f.kim }))
+        ),
+        case!("DELETE", "/items/{id}/transfer", Owner, |f| format!(
+            "/items/{}/transfer",
+            f.holiday
+        )),
+        case!("POST", "/items/{id}/transfer/accept", Offered, |f| format!(
+            "/items/{}/transfer/accept",
+            f.gift
+        )),
+        case!(
+            "POST",
+            "/items/{id}/transfer/decline",
+            Offered,
+            |f| format!("/items/{}/transfer/decline", f.gift)
+        ),
+        case!("GET", "/transfers", Own, |f| "/transfers".into()),
+        // Anyone signed in may ask, and hears the same whatever it is.
+        case!(
+            "POST",
+            "/items/{id}/access-requests",
+            Own,
+            |f| format!("/items/{}/access-requests", f.private),
+            Some(json!({ "message": "May I?" }))
+        ),
+        case!("GET", "/items/{id}/access-requests", Manager, |f| format!(
+            "/items/{}/access-requests",
+            f.holiday
+        )),
+        case!(
+            "DELETE",
+            "/items/{id}/access-requests/{user}",
+            Manager,
+            |f| format!("/items/{}/access-requests/{}", f.holiday, f.lee)
+        ),
         case!("GET", "/shared", Own, |f| "/shared".into()),
         case!("GET", "/shared-by-me", Own, |f| "/shared-by-me".into()),
         case!("GET", "/trash", Own, |f| "/trash".into()),
@@ -542,8 +631,12 @@ async fn every_address_checks_access() {
         // Fresh files for each, so one person's change doesn't decide the
         // next one's answer. The owner goes last. Max, a manager, may change
         // what Sam may, so he gets files of his own.
-        let f = files(&server, n).await;
-        let theirs = files(&server, n + 10_000).await;
+        let mut f = files(&server, n).await;
+        let mut theirs = files(&server, n + 10_000).await;
+        if case.needs == Needs::Offered {
+            f.gift = gift(&server, n).await;
+            theirs.gift = gift(&server, n + 10_000).await;
+        }
         let people = [
             ("lee", &server.lee, None),
             ("kim", &server.kim, Some(Needs::Viewer)),
@@ -576,6 +669,7 @@ async fn every_address_checks_access() {
             }
             let allowed = match (case.needs, has) {
                 (Needs::Own, _) => true,
+                (Needs::Offered, _) => name == "kim",
                 (_, None) => false,
                 (Needs::OwnerAlone, Some(has)) => has == Needs::OwnerAlone,
                 (Needs::Owner, Some(has)) => has == Needs::OwnerAlone,
@@ -587,6 +681,13 @@ async fn every_address_checks_access() {
                 assert!(
                     status != StatusCode::FORBIDDEN && !hidden(&reply),
                     "{label} as {name}: expected access, got {status}: {}",
+                    reply.text()
+                );
+            } else if case.needs == Needs::Offered && has.is_some() {
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{label} as {name}: {}",
                     reply.text()
                 );
             } else if has.is_none() || matches!(case.needs, Needs::OwnerAlone | Needs::ManagerAlone)
@@ -1257,4 +1358,95 @@ async fn webdav_shared_follows_each_persons_access() {
     // Lee sees nothing at all.
     let reply = s.shared_dav(&s.lee, "GET", photo, &[], "").await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ownership_passes_on_and_access_can_be_asked_for() {
+    let s = &start().await;
+    let f = files(s, 20_000).await;
+    let sam_id = s.sam.id.to_string();
+
+    // Alex offers the holiday folder to Sam, who sees it waiting.
+    let offered = s
+        .api(
+            &s.alex,
+            "PUT",
+            &format!("/items/{}/transfer", f.holiday),
+            Some(json!({ "to": sam_id })),
+        )
+        .await;
+    assert_eq!(offered.status, StatusCode::OK, "{}", offered.text());
+    let offer = offered.json();
+    assert_eq!(offer["to"]["username"], "sam");
+    assert_eq!(offer["from"]["username"], "alex");
+    // Two versions of the photo.
+    assert_eq!(offer["size"], 11);
+    let path = format!("/items/{}/transfer", f.holiday);
+    assert_eq!(s.api(&s.kim, "GET", &path, None).await.json(), Value::Null);
+    assert_eq!(
+        s.api(&s.sam, "GET", &path, None).await.json()["to"]["username"],
+        "sam"
+    );
+    let waiting = s.api(&s.sam, "GET", "/transfers", None).await.json();
+    assert_eq!(waiting.as_array().unwrap().len(), 1);
+    assert_eq!(waiting[0]["item_view"]["name"], "Holiday 20000");
+    let bell = s.api(&s.sam, "GET", "/notifications", None).await.json();
+    assert_eq!(bell["notifications"][0]["action"], "ownership_offered");
+
+    // Sam accepts, and it's at the top of Sam's My Drive.
+    let accepted = s.api(&s.sam, "POST", &format!("{path}/accept"), None).await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.text());
+    let sams_top = id(s.api(&s.sam, "GET", "/top", None).await);
+    let holiday = accepted.json();
+    assert_eq!(holiday["access"], "owner");
+    assert_eq!(holiday["parent"], json!(sams_top));
+    let item = format!("/items/{}", f.holiday);
+    assert_eq!(
+        s.api(&s.alex, "GET", &item, None).await.json()["access"],
+        "editor"
+    );
+    assert_eq!(
+        s.api(&s.kim, "GET", &item, None).await.json()["access"],
+        "viewer"
+    );
+    let bell = s.api(&s.alex, "GET", "/notifications", None).await.json();
+    assert_eq!(bell["notifications"][0]["action"], "ownership_transferred");
+    assert!(
+        s.api(&s.sam, "GET", "/transfers", None)
+            .await
+            .json()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Lee asks for Alex's private folder, and for something that doesn't
+    // exist, and hears the same.
+    let ask = |item: String| async move {
+        s.api(
+            &s.lee,
+            "POST",
+            &format!("/items/{item}/access-requests"),
+            Some(json!({ "message": "For the trip" })),
+        )
+        .await
+    };
+    let real = ask(f.private.clone()).await;
+    let made_up = ask(accordion_types::ItemId::generate().to_string()).await;
+    assert_eq!(real.status, StatusCode::ACCEPTED);
+    assert_eq!((made_up.status, made_up.body), (real.status, real.body));
+    let requests = format!("/items/{}/access-requests", f.private);
+    let asked = s.api(&s.alex, "GET", &requests, None).await.json();
+    assert_eq!(asked[0]["user"]["username"], "lee");
+    assert_eq!(asked[0]["message"], "For the trip");
+    let bell = s.api(&s.alex, "GET", "/notifications", None).await.json();
+    assert_eq!(bell["notifications"][0]["action"], "access_requested");
+
+    // Sharing it answers the request.
+    assert_eq!(
+        share(s, &f.private, &s.lee, "viewer").await.status,
+        StatusCode::OK
+    );
+    let asked = s.api(&s.alex, "GET", &requests, None).await.json();
+    assert_eq!(asked, json!([]));
 }

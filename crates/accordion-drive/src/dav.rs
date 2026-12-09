@@ -338,7 +338,7 @@ fn names(path: &DavPath) -> FsResult<Vec<String>> {
 fn fs_error(err: storage::Error) -> FsError {
     use storage::Error::*;
     match err {
-        NotFound | UserNotFound | UploadNotFound | UnknownPlace(_) => FsError::NotFound,
+        NotFound | UserNotFound | UploadNotFound | UnknownPlace(_) | NoOffer => FsError::NotFound,
         NameTaken { .. } => FsError::Exists,
         InvalidName
         | NotAFolder
@@ -352,6 +352,9 @@ fn fs_error(err: storage::Error) -> FsError {
         | NotSharer
         | ManagersByOwner
         | NotOwner
+        | OfferNeedsShare
+        | GuestOwner
+        | MessageTooLong
         | InvalidRetention
         | InvalidVersionName
         | InTrash

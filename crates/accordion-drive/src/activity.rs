@@ -133,7 +133,7 @@ impl<'a> Names<'a> {
 
     async fn event(&mut self, event: Event) -> Result<EventView, ApiError> {
         let mut details = event.details;
-        if event.action == Action::Moved {
+        if matches!(event.action, Action::Moved | Action::OwnershipTransferred) {
             for end in ["from", "to"] {
                 let folder = details
                     .get(end)
@@ -245,7 +245,13 @@ pub(crate) async fn notifications(
         if folder.is_some()
             && !matches!(
                 event.action,
-                Action::ReminderDue | Action::Mentioned | Action::Replied
+                Action::ReminderDue
+                    | Action::Mentioned
+                    | Action::Replied
+                    | Action::OwnershipOffered
+                    | Action::OwnershipDeclined
+                    | Action::OwnershipTransferred
+                    | Action::AccessRequested
             )
             && last_key.as_ref() == Some(&key)
             && let Some(group) = views.last_mut()

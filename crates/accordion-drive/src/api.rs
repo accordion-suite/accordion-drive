@@ -41,6 +41,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use crate::settings::{DriveSettings, NewSettings};
 use crate::{
     DriveState, activity, archive, colors, descriptions, links, places, sharing, sync, time,
+    transfers,
 };
 
 /// Says where a piece of a resumable upload starts. The name follows the
@@ -99,6 +100,23 @@ pub(crate) fn routes(state: DriveState) -> Router {
         )
         .route("/links", get(links::all_links))
         .route("/links/{id}", delete(links::remove_link))
+        .route(
+            "/items/{id}/transfer",
+            get(transfers::offer)
+                .put(transfers::make_offer)
+                .delete(transfers::cancel),
+        )
+        .route("/items/{id}/transfer/accept", post(transfers::accept))
+        .route("/items/{id}/transfer/decline", post(transfers::decline))
+        .route("/transfers", get(transfers::waiting))
+        .route(
+            "/items/{id}/access-requests",
+            get(transfers::requests).post(transfers::request_access),
+        )
+        .route(
+            "/items/{id}/access-requests/{user}",
+            delete(transfers::decline_request),
+        )
         .route("/shared", get(sharing::shared_with_me))
         .route("/shared-by-me", get(sharing::shared_by_me))
         .route(
