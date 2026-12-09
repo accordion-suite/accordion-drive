@@ -47,6 +47,8 @@ pub struct Server {
     pub ray: Person,
     /// One more, who reaches what's shared with a group they're in.
     pub gil: Person,
+    /// One more, for managing what's shared with them.
+    pub max: Person,
     pub identity: Identity,
 }
 
@@ -186,6 +188,7 @@ pub async fn start() -> Server {
         lee: person(&identity, "lee").await,
         ray: person(&identity, "ray").await,
         gil: person(&identity, "gil").await,
+        max: person(&identity, "max").await,
         identity,
         _dir: dir,
         _stop: stop,

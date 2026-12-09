@@ -178,11 +178,14 @@ pub(crate) struct ItemView {
     trashed_at: Option<String>,
     /// Whether the signed-in user starred it.
     starred: bool,
-    /// What the signed-in user may do with it: "owner", "editor",
-    /// "commenter", or "viewer".
+    /// What the signed-in user may do with it: "owner", "manager",
+    /// "editor", "commenter", or "viewer".
     access: &'static str,
     /// The owner's name, when it's someone else's.
     owner: Option<String>,
+    /// The owner's ID, when it's someone else's, such as for a manager's
+    /// **Share** dialog to show them.
+    owner_id: Option<UserId>,
     /// For the owner: whether they shared it with anyone, or it has a link
     /// that works.
     shared: bool,
@@ -210,6 +213,7 @@ pub(crate) struct Reader {
 pub(crate) fn access_name(access: Access) -> &'static str {
     match access {
         Access::Owner => "owner",
+        Access::Manager => "manager",
         Access::Editor => "editor",
         Access::Commenter => "commenter",
         Access::Viewer => "viewer",
@@ -228,6 +232,7 @@ impl ItemView {
         let shared = item.owner == reader.user && reader.shared.contains(&item.id);
         let owner = (item.owner != reader.user)
             .then(|| reader.names.get(&item.owner).cloned().unwrap_or_default());
+        let owner_id = (item.owner != reader.user).then_some(item.owner);
         let (kind, version, blob) = match item.kind {
             ItemKind::Folder => ("folder", None, None),
             ItemKind::File { version, blob } => ("file", Some(version), Some(blob)),
@@ -298,6 +303,7 @@ impl ItemView {
             starred,
             access: access_name(access),
             owner,
+            owner_id,
             shared,
             color,
         }

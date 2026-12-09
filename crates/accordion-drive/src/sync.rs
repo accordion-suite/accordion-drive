@@ -36,7 +36,8 @@ pub(crate) struct SyncItemView {
     modified_at: String,
     /// "owner", "editor", or "viewer". A device keeps what a viewer has
     /// read-only. A commenter can't change files either, and devices don't
-    /// know the level, so they're told "viewer".
+    /// know the level, so they're told "viewer". A manager changes files as
+    /// an editor does, so devices are told "editor".
     access: &'static str,
     /// Everything inside changed for the person too, so the device lists
     /// it again with `/sync/folders/{id}`.
@@ -67,6 +68,7 @@ impl From<SyncItem> for SyncItemView {
             modified_at: item.modified_at,
             access: match entry.access {
                 Access::Commenter => access_name(Access::Viewer),
+                Access::Manager => access_name(Access::Editor),
                 access => access_name(access),
             },
             whole: entry.whole,

@@ -19,7 +19,8 @@ fn hidden(reply: &Reply) -> bool {
 }
 
 /// Alex's files: a "Holiday" folder shared with Sam as an editor, Kim as a
-/// viewer, Ray as a commenter, and a group with Gil in it as viewers, with a
+/// viewer, Ray as a commenter, Max as a manager, and a group with Gil in it
+/// as viewers, with a
 /// photo that has two versions, and a deleted file. Lee has no access, and
 /// "Private" is Alex's alone.
 struct Fixture {
@@ -112,6 +113,7 @@ async fn files(server: &Server, n: usize) -> Fixture {
         (&server.sam, "editor"),
         (&server.kim, "viewer"),
         (&server.ray, "commenter"),
+        (&server.max, "manager"),
     ] {
         assert_eq!(
             share(server, &holiday, person, level).await.status,
@@ -166,6 +168,10 @@ async fn files(server: &Server, n: usize) -> Fixture {
 enum Needs {
     Viewer,
     Editor,
+    /// The owner and managers.
+    Manager,
+    /// The owner and managers, and hidden from everyone else.
+    ManagerAlone,
     Owner,
     /// Only the owner, and hidden from everyone else, like what's in the
     /// trash.
@@ -336,18 +342,18 @@ fn cases() -> Vec<Case> {
             Editor,
             |f| format!("/items/{}/versions/{}/name", f.photo, f.first_version)
         ),
-        case!("GET", "/items/{id}/shares", Owner, |f| format!(
+        case!("GET", "/items/{id}/shares", Manager, |f| format!(
             "/items/{}/shares",
             f.holiday
         )),
         case!(
             "PUT",
             "/items/{id}/shares/{user}",
-            Owner,
+            Manager,
             |f| format!("/items/{}/shares/{}", f.holiday, f.lee),
             Some(json!({ "level": "viewer" }))
         ),
-        case!("DELETE", "/items/{id}/shares/{user}", Owner, |f| format!(
+        case!("DELETE", "/items/{id}/shares/{user}", Manager, |f| format!(
             "/items/{}/shares/{}",
             f.holiday, f.kim
         )),
@@ -355,21 +361,21 @@ fn cases() -> Vec<Case> {
             "/items/{}/shares",
             f.holiday
         )),
-        case!("GET", "/items/{id}/group-shares", Owner, |f| format!(
+        case!("GET", "/items/{id}/group-shares", Manager, |f| format!(
             "/items/{}/group-shares",
             f.holiday
         )),
         case!(
             "PUT",
             "/items/{id}/group-shares/{group}",
-            Owner,
+            Manager,
             |f| format!("/items/{}/group-shares/{}", f.holiday, f.group),
             Some(json!({ "level": "editor" }))
         ),
         case!(
             "DELETE",
             "/items/{id}/group-shares/{group}",
-            Owner,
+            Manager,
             |f| format!("/items/{}/group-shares/{}", f.holiday, f.group)
         ),
         case!("GET", "/items/{id}/links", Editor, |f| format!(
@@ -384,7 +390,7 @@ fn cases() -> Vec<Case> {
             Some(json!({ "expires": "1d" }))
         ),
         case!("GET", "/links", Admin, |f| "/links".into()),
-        case!("DELETE", "/links/{id}", OwnerAlone, |f| format!(
+        case!("DELETE", "/links/{id}", ManagerAlone, |f| format!(
             "/links/{}",
             f.link
         )),
@@ -534,9 +540,10 @@ async fn every_address_checks_access() {
     for (n, case) in cases().into_iter().enumerate() {
         let label = format!("{} {}", case.method, case.route);
         // Fresh files for each, so one person's change doesn't decide the
-        // next one's answer. The owner goes last.
+        // next one's answer. The owner goes last. Max, a manager, may change
+        // what Sam may, so he gets files of his own.
         let f = files(&server, n).await;
-        let (path, body) = (case.request)(&f);
+        let theirs = files(&server, n + 10_000).await;
         let people = [
             ("lee", &server.lee, None),
             ("kim", &server.kim, Some(Needs::Viewer)),
@@ -546,9 +553,11 @@ async fn every_address_checks_access() {
             // A viewer through a group.
             ("gil", &server.gil, Some(Needs::Viewer)),
             ("sam", &server.sam, Some(Needs::Editor)),
+            ("max", &server.max, Some(Needs::Manager)),
             ("alex", &server.alex, Some(Needs::OwnerAlone)),
         ];
         for (name, person, has) in people {
+            let (path, body) = (case.request)(if name == "max" { &theirs } else { &f });
             let reply = if case.method == "PATCH" && case.route == "/uploads/{id}" {
                 server
                     .send(
@@ -570,6 +579,7 @@ async fn every_address_checks_access() {
                 (_, None) => false,
                 (Needs::OwnerAlone, Some(has)) => has == Needs::OwnerAlone,
                 (Needs::Owner, Some(has)) => has == Needs::OwnerAlone,
+                (Needs::ManagerAlone, Some(has)) => has >= Needs::Manager,
                 (needs, Some(has)) => has >= needs,
             };
             let status = reply.status;
@@ -579,7 +589,8 @@ async fn every_address_checks_access() {
                     "{label} as {name}: expected access, got {status}: {}",
                     reply.text()
                 );
-            } else if has.is_none() || case.needs == Needs::OwnerAlone {
+            } else if has.is_none() || matches!(case.needs, Needs::OwnerAlone | Needs::ManagerAlone)
+            {
                 assert!(
                     hidden(&reply),
                     "{label} as {name}: expected \"not found\", got {status}: {}",
@@ -622,7 +633,8 @@ async fn shares_and_lists_whats_shared() {
         [
             (json!("sam"), json!("editor")),
             (json!("kim"), json!("viewer")),
-            (json!("ray"), json!("commenter"))
+            (json!("ray"), json!("commenter")),
+            (json!("max"), json!("manager"))
         ]
     );
     let rays = s.api(&s.ray, "GET", "/shared", None).await.json();
@@ -845,6 +857,52 @@ async fn shares_with_a_group() {
         s.api(&s.gil, "GET", "/shared", None).await.json(),
         json!([])
     );
+}
+
+#[tokio::test]
+async fn managers_share_below_manager() {
+    let server = start().await;
+    let f = files(&server, 900).await;
+    let max = &server.max;
+    let item = server
+        .api(max, "GET", &format!("/items/{}", f.holiday), None)
+        .await;
+    assert_eq!(item.json()["access"], "manager");
+    let shares = server
+        .api(max, "GET", &format!("/items/{}/shares", f.holiday), None)
+        .await;
+    assert_eq!(shares.status, StatusCode::OK);
+
+    // Max shares, but makes nobody a manager.
+    let lee = format!("/items/{}/shares/{}", f.holiday, f.lee);
+    let given = server
+        .api(max, "PUT", &lee, Some(json!({ "level": "editor" })))
+        .await;
+    assert_eq!(given.status, StatusCode::OK, "{}", given.text());
+    let refused = server
+        .api(max, "PUT", &lee, Some(json!({ "level": "manager" })))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.json()["error"],
+        "Only the owner can make someone a manager, or change or remove a manager."
+    );
+    let everyone = server
+        .api(max, "DELETE", &format!("/items/{}/shares", f.holiday), None)
+        .await;
+    assert_eq!(everyone.status, StatusCode::FORBIDDEN);
+
+    // Once Alex makes Lee a manager, only Alex changes that.
+    assert_eq!(
+        share(&server, &f.holiday, &server.lee, "manager")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let removed = server.api(max, "DELETE", &lee, None).await;
+    assert_eq!(removed.status, StatusCode::FORBIDDEN);
+    let removed = server.api(&server.alex, "DELETE", &lee, None).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

@@ -349,6 +349,9 @@ fn fs_error(err: storage::Error) -> FsError {
         | GiveToSelf
         | ShareWithOwner
         | ShareTopFolder
+        | NotSharer
+        | ManagersByOwner
+        | NotOwner
         | InvalidRetention
         | InvalidVersionName
         | InTrash

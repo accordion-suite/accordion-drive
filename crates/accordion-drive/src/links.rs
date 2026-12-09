@@ -441,14 +441,15 @@ impl DriveState {
     }
 }
 
-/// `GET /items/{id}/links`: an item's links, for its owner and editors.
+/// `GET /items/{id}/links`: an item's links, for its owner, managers, and
+/// editors. The owner and managers may remove any of them.
 pub(crate) async fn item_links(
     State(state): State<DriveState>,
     Authenticated(me): Authenticated,
     Path(id): Path<ItemId>,
 ) -> Result<Json<Vec<LinkView>>, ApiError> {
     let (_, access) = state.reach(me.user.id, id, Access::Editor).await?;
-    let anyones = access == Access::Owner || is_admin(&me);
+    let anyones = access >= Access::Manager || is_admin(&me);
     let mut views = Vec::new();
     for link in state.links.for_item(id).await? {
         let removable = anyones || link.made_by == me.user.id;
@@ -534,15 +535,15 @@ pub(crate) async fn make_link(
 }
 
 /// `DELETE /links/{id}`: removes a link, for whoever made it, the item's
-/// owner, or an admin. It stops working at once.
+/// owner or a manager, or an admin. It stops working at once.
 pub(crate) async fn remove_link(
     State(state): State<DriveState>,
     Authenticated(me): Authenticated,
     Path(id): Path<LinkId>,
 ) -> Result<StatusCode, ApiError> {
     let link = state.links.get(id).await?.ok_or_else(ApiError::not_found)?;
-    let owner = state.storage.access(me.user.id, link.item).await? == Some(Access::Owner);
-    if link.made_by != me.user.id && !owner && !is_admin(&me) {
+    let manages = state.storage.access(me.user.id, link.item).await? >= Some(Access::Manager);
+    if link.made_by != me.user.id && !manages && !is_admin(&me) {
         return Err(ApiError::not_found());
     }
     state.links.remove(id).await?;

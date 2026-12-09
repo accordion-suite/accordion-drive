@@ -1,7 +1,8 @@
 //! Sharing in `/api/drive`: who an item is shared with, sharing it with
 //! someone or a group or changing their access, **Shared with me**, and
 //! **Shared by me**. Core keeps the shares and decides what each person may
-//! do (decisions 16 and 35). Only the owner shares with people and groups.
+//! do (decisions 16 and 35). The owner and managers share with people and
+//! groups, managers below manager, and core enforces it.
 //! Links are in [`crate::links`], and **Shared by me** lists linked items
 //! too.
 
@@ -28,6 +29,8 @@ pub(crate) enum Level {
     /// Comments where the file's app has comments, such as Docs.
     Commenter,
     Editor,
+    /// Also shares it, below manager. Only the owner makes managers.
+    Manager,
 }
 
 impl From<Level> for ShareLevel {
@@ -36,6 +39,7 @@ impl From<Level> for ShareLevel {
             Level::Viewer => Self::Viewer,
             Level::Commenter => Self::Commenter,
             Level::Editor => Self::Editor,
+            Level::Manager => Self::Manager,
         }
     }
 }
@@ -46,6 +50,7 @@ impl From<ShareLevel> for Level {
             ShareLevel::Viewer => Self::Viewer,
             ShareLevel::Commenter => Self::Commenter,
             ShareLevel::Editor => Self::Editor,
+            ShareLevel::Manager => Self::Manager,
         }
     }
 }
@@ -103,14 +108,14 @@ impl DriveState {
     }
 }
 
-/// `GET /items/{id}/shares`: who the owner shared an item with, in the
-/// order they were added. Shares on the folders above it aren't included.
+/// `GET /items/{id}/shares`: who an item is shared with, for its owner and
+/// managers, in the order they were added. Shares on the folders above it aren't included.
 pub(crate) async fn shares(
     State(state): State<DriveState>,
     Authenticated(me): Authenticated,
     Path(id): Path<ItemId>,
 ) -> Result<Json<Vec<ShareView>>, ApiError> {
-    state.reach(me.user.id, id, Access::Owner).await?;
+    state.reach(me.user.id, id, Access::Manager).await?;
     let mut views = Vec::new();
     for share in state.storage.shares(id).await? {
         views.extend(state.share_view(share).await?);
@@ -123,15 +128,15 @@ pub(crate) struct ShareRequest {
     level: Level,
 }
 
-/// `GET /items/{id}/group-shares`: the groups the owner shared an item
-/// with, in the order they were added. Shares on the folders above it
+/// `GET /items/{id}/group-shares`: the groups an item is shared with, for
+/// its owner and managers, in the order they were added. Shares on the folders above it
 /// aren't included.
 pub(crate) async fn group_shares(
     State(state): State<DriveState>,
     Authenticated(me): Authenticated,
     Path(id): Path<ItemId>,
 ) -> Result<Json<Vec<GroupShareView>>, ApiError> {
-    state.reach(me.user.id, id, Access::Owner).await?;
+    state.reach(me.user.id, id, Access::Manager).await?;
     let groups = state.identity.groups().await?;
     let views = state
         .storage
@@ -151,7 +156,7 @@ pub(crate) async fn share_with_group(
     Path((id, group)): Path<(ItemId, GroupId)>,
     Json(request): Json<ShareRequest>,
 ) -> Result<Json<GroupShareView>, ApiError> {
-    state.reach(me.user.id, id, Access::Owner).await?;
+    state.reach(me.user.id, id, Access::Manager).await?;
     let share = state
         .by(&me)
         .share_with_group(id, group, request.level.into(), me.user.id)
@@ -169,7 +174,7 @@ pub(crate) async fn unshare_group(
     Authenticated(me): Authenticated,
     Path((id, group)): Path<(ItemId, GroupId)>,
 ) -> Result<StatusCode, ApiError> {
-    state.reach(me.user.id, id, Access::Owner).await?;
+    state.reach(me.user.id, id, Access::Manager).await?;
     state.by(&me).unshare_group(id, group, me.user.id).await?;
     tracing::info!(user = %me.user.id, item = %id, %group, "stopped sharing an item with a group");
     Ok(StatusCode::NO_CONTENT)
@@ -183,7 +188,7 @@ pub(crate) async fn share(
     Path((id, user)): Path<(ItemId, UserId)>,
     Json(request): Json<ShareRequest>,
 ) -> Result<Json<ShareView>, ApiError> {
-    state.reach(me.user.id, id, Access::Owner).await?;
+    state.reach(me.user.id, id, Access::Manager).await?;
     let share = state
         .by(&me)
         .share(id, user, request.level.into(), me.user.id)
@@ -203,7 +208,7 @@ pub(crate) async fn unshare(
     Authenticated(me): Authenticated,
     Path((id, user)): Path<(ItemId, UserId)>,
 ) -> Result<StatusCode, ApiError> {
-    state.reach(me.user.id, id, Access::Owner).await?;
+    state.reach(me.user.id, id, Access::Manager).await?;
     state.by(&me).unshare(id, user, me.user.id).await?;
     tracing::info!(user = %me.user.id, item = %id, with = %user, "stopped sharing an item");
     Ok(StatusCode::NO_CONTENT)
