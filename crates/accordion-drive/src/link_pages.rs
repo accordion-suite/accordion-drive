@@ -3,7 +3,8 @@
 //! listener, which answers on the internet, and its router has these routes
 //! and nothing else.
 //!
-//! The pages are plain HTML made here, with no script and no sign-in. A
+//! The pages are plain HTML made here, with no sign-in, and a script only
+//! for sending files through a link that takes them (decision 41). A
 //! link reaches its item and what's inside it, through core's folder walk,
 //! and nothing else. Previews are only for kinds of file that can't run
 //! code, and everything else only downloads. Expired, used up, removed, and
@@ -31,7 +32,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -39,11 +40,17 @@ use serde::Deserialize;
 use crate::DriveState;
 use crate::api::{self, Preview};
 use crate::archive;
+use crate::drops;
 use crate::links::Opened;
 
 /// Requests from one address in a minute: enough for a folder of a few
 /// hundred photos, whose thumbnails each take one.
 const REQUESTS_PER_MINUTE: usize = 600;
+
+/// Requests about sending files from one address in a minute: each file
+/// takes at least three, so a guest can send a few hundred photos at once.
+/// Pieces in flight are limited separately, by `DOWNLOADS_AT_ONCE`.
+const UPLOAD_REQUESTS_PER_MINUTE: usize = 2000;
 
 /// Wrong passwords from one address, and for one link from anywhere, in
 /// `PASSWORD_WINDOW`.
@@ -61,18 +68,22 @@ const UNLOCKED_FOR: Duration = Duration::from_secs(12 * 60 * 60);
 
 const COOKIE_NAME: &str = "accordion_link";
 
-/// Pages: their own style sheet, pictures and media from here, forms that
-/// post back here, and nothing else, not even a frame around them.
-const PAGE_POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; \
-                           media-src 'self'; form-action 'self'; frame-ancestors 'none'; \
-                           base-uri 'none'";
+/// Pages: their own style sheet and script, pictures and media from here,
+/// forms and uploads that go back here, and nothing else, not even a frame
+/// around them.
+const PAGE_POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; \
+                           img-src 'self'; media-src 'self'; connect-src 'self'; \
+                           form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const STYLE: &str = include_str!("link_pages/links.css");
+
+/// Sends files for a link that takes them.
+const SCRIPT: &str = include_str!("link_pages/links.js");
 
 /// What the link pages share.
 #[derive(Clone)]
 pub(crate) struct LinkPages {
-    drive: DriveState,
+    pub(crate) drive: DriveState,
     guard: Arc<Guard>,
 }
 
@@ -81,6 +92,7 @@ pub(crate) struct LinkPages {
 #[derive(Default)]
 struct Guard {
     requests: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    upload_requests: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     wrong_passwords: Mutex<HashMap<Tried, VecDeque<Instant>>>,
     downloads: Mutex<HashMap<IpAddr, usize>>,
     unlocked: Mutex<HashMap<String, (LinkId, Instant)>>,
@@ -110,8 +122,13 @@ fn room(times: &mut VecDeque<Instant>, window: Duration, limit: usize) -> bool {
 }
 
 impl Guard {
-    fn allow_request(&self, address: IpAddr) -> bool {
-        let mut requests = lock(&self.requests);
+    fn allow_request(&self, address: IpAddr, uploading: bool) -> bool {
+        let (requests, limit) = if uploading {
+            (&self.upload_requests, UPLOAD_REQUESTS_PER_MINUTE)
+        } else {
+            (&self.requests, REQUESTS_PER_MINUTE)
+        };
+        let mut requests = lock(requests);
         // Forget quiet addresses now and then, so the map stays small.
         if requests.len() > 10_000 {
             requests.retain(|_, times| {
@@ -121,7 +138,7 @@ impl Guard {
             });
         }
         let times = requests.entry(address).or_default();
-        let allowed = room(times, Duration::from_secs(60), REQUESTS_PER_MINUTE);
+        let allowed = room(times, Duration::from_secs(60), limit);
         if allowed {
             times.push_back(Instant::now());
         }
@@ -164,7 +181,7 @@ impl Guard {
     }
 
     /// Takes one of `address`'s downloads, if it has one free.
-    fn start_download(self: &Arc<Self>, address: IpAddr) -> Option<DownloadSlot> {
+    pub(crate) fn start_download(self: &Arc<Self>, address: IpAddr) -> Option<DownloadSlot> {
         let mut downloads = lock(&self.downloads);
         let count = downloads.entry(address).or_default();
         if *count >= DOWNLOADS_AT_ONCE {
@@ -178,9 +195,9 @@ impl Guard {
     }
 }
 
-/// One download in progress. It frees its place when the download ends,
+/// One download or upload in progress. It frees its place when it ends,
 /// however it ends.
-struct DownloadSlot {
+pub(crate) struct DownloadSlot {
     guard: Arc<Guard>,
     address: IpAddr,
 }
@@ -219,7 +236,18 @@ pub(crate) fn routes(drive: DriveState) -> Router {
     Router::new()
         .route("/robots.txt", get(robots))
         .route("/links.css", get(style))
+        .route("/links.js", get(script))
         .route("/s/{token}", get(root_page).post(give_password))
+        .route("/s/{token}/guest", post(drops::give_name))
+        .route("/s/{token}/guest/leave", post(drops::leave))
+        .route("/s/{token}/uploads", post(drops::start))
+        .route(
+            "/s/{token}/uploads/{id}",
+            get(drops::progress)
+                .patch(drops::append)
+                .delete(drops::take_back),
+        )
+        .route("/s/{token}/uploads/{id}/finish", post(drops::finish))
         .route("/s/{token}/i/{item}", get(item_page))
         .route("/s/{token}/download/{item}", get(download))
         .route("/s/{token}/thumbnail/{item}", get(thumbnail))
@@ -245,7 +273,13 @@ fn address(request: &Request) -> IpAddr {
 /// Limits requests from each address, and adds the headers every response
 /// on the internet gets.
 async fn guard_requests(State(state): State<LinkPages>, request: Request, next: Next) -> Response {
-    let mut response = if state.guard.allow_request(address(&request)) {
+    let uploading = request
+        .uri()
+        .path()
+        .split('/')
+        .nth(3)
+        .is_some_and(|part| part == "uploads");
+    let mut response = if state.guard.allow_request(address(&request), uploading) {
         next.run(request).await
     } else {
         too_many()
@@ -268,6 +302,17 @@ async fn robots() -> &'static str {
     "User-agent: *\nDisallow: /\n"
 }
 
+async fn script() -> Response {
+    (
+        [
+            (CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        SCRIPT,
+    )
+        .into_response()
+}
+
 async fn style() -> Response {
     (
         [
@@ -280,32 +325,32 @@ async fn style() -> Response {
 }
 
 /// A link, and the items from its own down to the one asked for.
-struct Reached {
-    opened: Opened,
-    path: Vec<Item>,
+pub(crate) struct Reached {
+    pub(crate) opened: Opened,
+    pub(crate) path: Vec<Item>,
 }
 
 impl Reached {
-    fn item(&self) -> &Item {
+    pub(crate) fn item(&self) -> &Item {
         self.path
             .last()
             .expect("a path has at least the link's item")
     }
 
-    fn root(&self) -> &Item {
+    pub(crate) fn root(&self) -> &Item {
         &self.path[0]
     }
 }
 
 /// Why a link doesn't open.
-enum Refused {
+pub(crate) enum Refused {
     /// It needs its password, which this browser hasn't given.
     Locked,
     NotWorking,
 }
 
 impl LinkPages {
-    async fn reach(
+    pub(crate) async fn reach(
         &self,
         token: &str,
         item: Option<ItemId>,
@@ -329,8 +374,13 @@ impl LinkPages {
         }
     }
 
+    /// Takes one of `address`'s places for a file arriving.
+    pub(crate) fn start_transfer(&self, address: IpAddr) -> Option<DownloadSlot> {
+        self.guard.start_download(address)
+    }
+
     /// Who shared the link's item, by the name people see.
-    async fn owner_name(&self, item: &Item) -> String {
+    pub(crate) async fn owner_name(&self, item: &Item) -> String {
         self.drive
             .identity
             .user(item.owner)
@@ -350,7 +400,7 @@ async fn root_page(
     match state.reach(&token, None, &headers).await {
         Ok(reached) => {
             count_opening(&state, &reached).await;
-            item_response(&state, &token, &reached).await
+            item_response(&state, &token, &reached, &headers).await
         }
         Err(Refused::Locked) => password_page(&token, false),
         Err(Refused::NotWorking) => not_working(),
@@ -364,7 +414,10 @@ async fn item_page(
     headers: HeaderMap,
 ) -> Response {
     match state.reach(&token, Some(item), &headers).await {
-        Ok(reached) => item_response(&state, &token, &reached).await,
+        Ok(reached) if reached.opened.link.kind.views() => {
+            item_response(&state, &token, &reached, &headers).await
+        }
+        Ok(_) => not_working(),
         Err(Refused::Locked) => password_page(&token, false),
         Err(Refused::NotWorking) => not_working(),
     }
@@ -438,6 +491,9 @@ async fn download(
     let Ok(reached) = state.reach(&token, Some(item), &headers).await else {
         return not_working();
     };
+    if !reached.opened.link.kind.views() {
+        return not_working();
+    }
     let Some(slot) = state.guard.start_download(from.ip().to_canonical()) else {
         return too_many();
     };
@@ -505,6 +561,9 @@ async fn thumbnail(
     let Ok(reached) = state.reach(&token, Some(item), &headers).await else {
         return not_working();
     };
+    if !reached.opened.link.kind.views() {
+        return not_working();
+    }
     let ItemKind::File { blob, .. } = &reached.item().kind else {
         return not_working();
     };
@@ -539,6 +598,9 @@ async fn preview(
     let Ok(reached) = state.reach(&token, Some(item), &headers).await else {
         return not_working();
     };
+    if !reached.opened.link.kind.views() {
+        return not_working();
+    }
     match api::preview_response(&state.drive, &headers, reached.item()).await {
         Ok(response) => response,
         Err(_) => not_working(),
@@ -546,10 +608,26 @@ async fn preview(
 }
 
 /// The page for a file or folder that a link reached.
-async fn item_response(state: &LinkPages, token: &str, reached: &Reached) -> Response {
+async fn item_response(
+    state: &LinkPages,
+    token: &str,
+    reached: &Reached,
+    headers: &HeaderMap,
+) -> Response {
     let item = reached.item();
     let owner = state.owner_name(reached.root()).await;
     let mut body = String::new();
+    // A file drop shows the folder's name and nothing in it.
+    if !reached.opened.link.kind.views() {
+        let _ = write!(
+            body,
+            "<p class=\"from\">{} asked you for files.</p><h1>{}</h1>",
+            escape(&owner),
+            escape(&item.name)
+        );
+        body.push_str(&drops::section(state, token, reached, headers).await);
+        return page(&item.name, &body, StatusCode::OK);
+    }
     let _ = write!(
         body,
         "<p class=\"from\">{} shared this with you.</p>",
@@ -596,6 +674,9 @@ async fn item_response(state: &LinkPages, token: &str, reached: &Reached) -> Res
                  file</a></p>",
                 item.id
             );
+            if reached.opened.link.kind.uploads() {
+                body.push_str(&drops::section(state, token, reached, headers).await);
+            }
             if children.is_empty() {
                 body.push_str("<p class=\"facts\">This folder is empty.</p>");
             } else {
@@ -869,7 +950,7 @@ fn password_page(token: &str, wrong: bool) -> Response {
 }
 
 /// The one page for every link that doesn't open.
-fn not_working() -> Response {
+pub(crate) fn not_working() -> Response {
     page(
         "This link doesn't work",
         "<h1>This link doesn't work</h1>\
@@ -891,7 +972,7 @@ fn too_many() -> Response {
     response
 }
 
-fn see_other(location: &str) -> Response {
+pub(crate) fn see_other(location: &str) -> Response {
     let mut response = StatusCode::SEE_OTHER.into_response();
     if let Ok(location) = HeaderValue::try_from(location) {
         response.headers_mut().insert(LOCATION, location);
@@ -899,7 +980,7 @@ fn see_other(location: &str) -> Response {
     response
 }
 
-fn page(title: &str, body: &str, status: StatusCode) -> Response {
+pub(crate) fn page(title: &str, body: &str, status: StatusCode) -> Response {
     let html = format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -907,7 +988,7 @@ fn page(title: &str, body: &str, status: StatusCode) -> Response {
          <meta name=\"referrer\" content=\"no-referrer\">\
          <title>{}</title><link rel=\"stylesheet\" href=\"/links.css\"></head>\
          <body><main>{body}</main>\
-         <footer>Shared from a home server running Accordion.</footer></body></html>\n",
+         <footer>Shared from a server running Accordion.</footer></body></html>\n",
         escape(title)
     );
     (
@@ -922,7 +1003,7 @@ fn page(title: &str, body: &str, status: StatusCode) -> Response {
 }
 
 /// Text made safe to put in HTML, in an element or an attribute.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -938,7 +1019,7 @@ fn escape(text: &str) -> String {
 }
 
 /// A size such as "2.4 MB".
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1000 {
         return if bytes == 1 {

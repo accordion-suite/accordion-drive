@@ -43,6 +43,11 @@ struct Fixture {
     shortcut: String,
     /// Alex's shortcut to the private folder, removed.
     removed_shortcut: String,
+    /// A file drop to the holiday folder that holds files for review, by
+    /// its path on the link pages, and a guest's cookie for it.
+    drop: (String, String),
+    /// A file sent through it, waiting for review.
+    held: String,
 }
 
 fn id(reply: Reply) -> String {
@@ -112,6 +117,46 @@ async fn gift(server: &Server, n: usize) -> String {
         .await;
     assert_eq!(offered.status, StatusCode::OK, "{}", offered.text());
     gift
+}
+
+/// Sends a file through a file drop, and returns its ID.
+async fn hold(server: &Server, (path, cookie): &(String, String)) -> String {
+    let started = server
+        .link(
+            "POST",
+            &format!("{path}/uploads"),
+            &[
+                ("cookie", cookie),
+                ("x-accordion-guest", "1"),
+                ("content-type", "application/json"),
+            ],
+            json!({ "name": "sent.jpg", "size": 2 }).to_string(),
+        )
+        .await;
+    let upload = id(started);
+    let piece = server
+        .link(
+            "PATCH",
+            &format!("{path}/uploads/{upload}"),
+            &[
+                ("cookie", cookie),
+                ("x-accordion-guest", "1"),
+                ("upload-offset", "0"),
+            ],
+            "hi",
+        )
+        .await;
+    assert_eq!(piece.status, StatusCode::OK, "{}", piece.text());
+    let finished = server
+        .link(
+            "POST",
+            &format!("{path}/uploads/{upload}/finish"),
+            &[("cookie", cookie), ("x-accordion-guest", "1")],
+            "",
+        )
+        .await;
+    assert_eq!(finished.json()["state"], "held", "{}", finished.text());
+    upload
 }
 
 /// Alex's files for one test, in folders named with `n` so that tests
@@ -216,7 +261,47 @@ async fn files(server: &Server, n: usize) -> Fixture {
         )
         .await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    let made = server
+        .api(
+            alex,
+            "POST",
+            &format!("/items/{holiday}/links"),
+            Some(json!({ "expires": "1d", "kind": "upload", "review": true })),
+        )
+        .await
+        .json();
+    let path = made["url"]
+        .as_str()
+        .unwrap()
+        .split_once("/s/")
+        .map(|(_, token)| format!("/s/{token}"))
+        .unwrap();
+    let named = server
+        .link(
+            "POST",
+            &format!("{path}/guest"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "name=Jo",
+        )
+        .await;
+    assert!(
+        named.headers.contains_key("set-cookie"),
+        "{} {} {made}",
+        named.status,
+        named.text()
+    );
+    let cookie = named.headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let drop = (path, cookie);
+    let held = hold(server, &drop).await;
     Fixture {
+        drop,
+        held,
         link,
         gift: String::new(),
         shortcut,
@@ -639,6 +724,24 @@ fn cases() -> Vec<Case> {
         )),
         // Each person's own list. Without a cursor, it's 410: start over.
         case!("GET", "/sync/changes", Own, |f| "/sync/changes".into()),
+        // Files sent through a link wait for whoever can add files to
+        // their folder.
+        case!("GET", "/items/{id}/held", Editor, |f| format!(
+            "/items/{}/held",
+            f.holiday
+        )),
+        case!("GET", "/held/{id}/content", Editor, |f| format!(
+            "/held/{}/content",
+            f.held
+        )),
+        case!("POST", "/held/{id}/accept", Editor, |f| format!(
+            "/held/{}/accept",
+            f.held
+        )),
+        case!("DELETE", "/held/{id}", Editor, |f| format!(
+            "/held/{}",
+            f.held
+        )),
     ]
 }
 
@@ -708,6 +811,11 @@ async fn every_address_checks_access() {
             ("alex", &server.alex, Some(Needs::OwnerAlone)),
         ];
         for (name, person, has) in people {
+            // Reviewing a held file uses it up, so each person gets one.
+            if case.route.starts_with("/held/") {
+                f.held = hold(&server, &f.drop).await;
+                theirs.held = hold(&server, &theirs.drop).await;
+            }
             let (path, body) = (case.request)(if name == "max" { &theirs } else { &f });
             let reply = if case.method == "PATCH" && case.route == "/uploads/{id}" {
                 server

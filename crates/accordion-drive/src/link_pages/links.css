@@ -315,3 +315,106 @@ footer {
 .contents .depth-3 { padding-left: 60px; }
 .contents .depth-4 { padding-left: 80px; }
 .contents .depth-5 { padding-left: 100px; }
+
+/* Sending files through a link that takes them (decision 41). */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.send {
+  margin: 16px 0 8px;
+}
+
+.send h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.send h3 {
+  margin: 20px 0 4px;
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.as {
+  margin: 0 0 12px;
+  color: var(--hint);
+}
+
+.as span {
+  margin-right: 4px;
+}
+
+button.plain {
+  display: inline;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--accent);
+  font-weight: inherit;
+  text-decoration: underline;
+}
+
+.drop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 24px 16px;
+  border: 2px dashed var(--line);
+  border-radius: 12px;
+}
+
+.drop label {
+  margin: 0;
+}
+
+.drop.over {
+  border-color: var(--accent);
+  background: var(--page);
+}
+
+.drop:focus-within .button {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.or {
+  color: var(--hint);
+}
+
+.sent {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sent li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.sent .name {
+  flex: 1 1 12em;
+  overflow-wrap: anywhere;
+}
+
+.sent .detail {
+  color: var(--hint);
+}
+
+.sent progress {
+  flex: 1 0 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}

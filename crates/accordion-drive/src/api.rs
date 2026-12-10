@@ -40,13 +40,13 @@ use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::settings::{DriveSettings, NewSettings};
 use crate::{
-    DriveState, activity, archive, colors, descriptions, links, places, sharing, shortcuts, sync,
-    time, transfers,
+    DriveState, activity, archive, colors, descriptions, drops, links, places, sharing, shortcuts,
+    sync, time, transfers,
 };
 
 /// Says where a piece of a resumable upload starts. The name follows the
 /// tus protocol, which uses the same header for the same purpose.
-const UPLOAD_OFFSET: &str = "upload-offset";
+pub(crate) const UPLOAD_OFFSET: &str = "upload-offset";
 
 pub(crate) fn routes(state: DriveState) -> Router {
     Router::new()
@@ -155,6 +155,10 @@ pub(crate) fn routes(state: DriveState) -> Router {
             get(upload).patch(append).delete(cancel_upload),
         )
         .route("/uploads/{id}/finish", post(finish_upload))
+        .route("/items/{id}/held", get(drops::held))
+        .route("/held/{id}", delete(drops::refuse))
+        .route("/held/{id}/accept", post(drops::accept))
+        .route("/held/{id}/content", get(drops::content))
         .route("/sync/start", get(sync::start))
         .route("/sync/folders/{id}", get(sync::folder))
         .route("/sync/changes", get(sync::changes))
@@ -1811,6 +1815,9 @@ struct FactsView {
     /// Whether the document goes on past `pages`, which is then as far as
     /// its preview goes.
     more_pages: bool,
+    /// The name of whoever sent it through a link (decision 41).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent_by: Option<String>,
 }
 
 impl From<Facts> for FactsView {
@@ -1821,6 +1828,7 @@ impl From<Facts> for FactsView {
             seconds: facts.seconds,
             pages: facts.pages,
             more_pages: facts.more_pages,
+            sent_by: None,
         }
     }
 }
@@ -1837,7 +1845,9 @@ async fn facts(
         return Ok(Json(FactsView::default()));
     };
     let facts = state.thumbnails.facts(blob.hash).await?;
-    Ok(Json(facts.map(FactsView::from).unwrap_or_default()))
+    let mut view = facts.map(FactsView::from).unwrap_or_default();
+    view.sent_by = state.drops.sender_of(id).await?;
+    Ok(Json(view))
 }
 
 #[derive(Deserialize)]
@@ -2229,7 +2239,7 @@ async fn owned_upload(state: &DriveState, user: UserId, id: UploadId) -> Result<
 }
 
 /// Reads a request body as it arrives, without holding it all in memory.
-fn reader(body: Body) -> impl AsyncRead + Unpin + Send {
+pub(crate) fn reader(body: Body) -> impl AsyncRead + Unpin + Send {
     StreamReader::new(body.into_data_stream().map_err(io::Error::other))
 }
 
@@ -2349,7 +2359,7 @@ async fn send_file(
 
 /// Sends an open file of `size` bytes, or the part a `Range` header asks
 /// for.
-async fn send(
+pub(crate) async fn send(
     request: &HeaderMap,
     mut file: tokio::fs::File,
     size: u64,

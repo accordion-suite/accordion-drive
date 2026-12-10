@@ -5,8 +5,10 @@
 //! A link's address carries a random 128-bit token. Only its SHA-256 is
 //! stored, as for app passwords, so a link is shown once, when it's made.
 //! A link gives view-only access to its item and everything inside it, and
-//! can have a password, an expiry date, and a download limit. The pages it
-//! opens are in [`crate::link_pages`], on a listener of their own.
+//! can have a password, an expiry date, and a download limit. A link to a
+//! folder can take files instead, or as well (decision 41), which
+//! [`crate::drops`] handles. The pages it opens are in
+//! [`crate::link_pages`], on a listener of their own.
 
 use accordion_core::db::rusqlite::{self, OptionalExtension, Row};
 use accordion_core::db::{Database, Migration};
@@ -63,10 +65,64 @@ const TOKEN_BYTES: usize = 16;
 
 const MAX_NOTE_LEN: usize = 200;
 
+pub(crate) const DROP_MIGRATION: Migration = Migration {
+    version: 7,
+    name: "file drop links",
+    sql: "
+    -- What a link to a folder lets its visitors do (decision 41): view it,
+    -- upload to it, or both. Links to files only view.
+    ALTER TABLE drive_links ADD COLUMN kind TEXT NOT NULL DEFAULT 'view'
+        CHECK (kind IN ('view', 'upload', 'both'));
+    -- Whether uploads wait for review before they join the folder.
+    ALTER TABLE drive_links ADD COLUMN review INTEGER NOT NULL DEFAULT 0
+        CHECK (review IN (0, 1));
+    -- How many bytes the link takes, counting what's still kept.
+    ALTER TABLE drive_links ADD COLUMN size_limit INTEGER CHECK (size_limit > 0);
+    -- When its maker last heard that files arrived, at most once an hour.
+    ALTER TABLE drive_links ADD COLUMN upload_noticed_at TEXT;
+
+    -- Someone without an account who gave their name to send files
+    -- through a link. Their browser keeps the token, which is stored only
+    -- as a hash. They go when the link does.
+    CREATE TABLE drive_link_guests (
+        id BLOB PRIMARY KEY CHECK (length(id) = 16),
+        link_id BLOB NOT NULL REFERENCES drive_links (id) ON DELETE CASCADE,
+        token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX drive_link_guests_link ON drive_link_guests (link_id);
+
+    -- A file sent through a link, by its upload's ID: arriving, held for
+    -- review, or saved in the folder. Rows stay after the link and the
+    -- guest go, so a saved file still says who sent it.
+    CREATE TABLE drive_sent (
+        id BLOB PRIMARY KEY CHECK (length(id) = 16),
+        link_id BLOB NOT NULL CHECK (length(link_id) = 16),
+        guest_id BLOB REFERENCES drive_link_guests (id) ON DELETE SET NULL,
+        -- The name they gave.
+        sender TEXT NOT NULL,
+        folder_id BLOB NOT NULL CHECK (length(folder_id) = 16),
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL CHECK (size >= 0),
+        state TEXT NOT NULL CHECK (state IN ('sending', 'held', 'saved')),
+        -- Once saved: the file, and the contents it was saved with, which
+        -- is all its sender may take back.
+        item_id BLOB CHECK (length(item_id) = 16),
+        hash BLOB CHECK (length(hash) = 32),
+        created_at TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX drive_sent_link ON drive_sent (link_id);
+    CREATE INDEX drive_sent_guest ON drive_sent (guest_id);
+    CREATE INDEX drive_sent_held ON drive_sent (folder_id) WHERE state = 'held';
+    CREATE INDEX drive_sent_item ON drive_sent (item_id);
+    ",
+};
+
 macro_rules! link_columns {
     () => {
         "id, item_id, made_by, password_hash IS NOT NULL, note, created_at, expires_at, \
-         download_limit, downloads, opens, last_opened_at"
+         download_limit, downloads, opens, last_opened_at, kind, review, size_limit"
     };
 }
 
@@ -96,6 +152,57 @@ pub(crate) struct Link {
     pub downloads: u32,
     pub opens: u32,
     pub last_opened_at: Option<String>,
+    pub kind: Kind,
+    /// Whether uploads wait for review.
+    pub review: bool,
+    pub size_limit: Option<u64>,
+}
+
+/// What a link lets its visitors do.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    #[default]
+    View,
+    /// Send files, without seeing what's there.
+    Upload,
+    /// View, and send files.
+    Both,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Upload => "upload",
+            Self::Both => "both",
+        }
+    }
+
+    fn from_text(text: &str) -> Self {
+        match text {
+            "upload" => Self::Upload,
+            "both" => Self::Both,
+            _ => Self::View,
+        }
+    }
+
+    pub fn views(self) -> bool {
+        self != Self::Upload
+    }
+
+    pub fn uploads(self) -> bool {
+        self != Self::View
+    }
+}
+
+/// A new link's rules.
+pub(crate) struct Rules {
+    pub expires: Expires,
+    pub download_limit: Option<u32>,
+    pub kind: Kind,
+    pub review: bool,
+    pub size_limit: Option<u64>,
 }
 
 /// Drive's links. Cloning it is cheap.
@@ -150,8 +257,7 @@ impl Links {
         made_by: UserId,
         password_hash: Option<String>,
         note: String,
-        expires: Expires,
-        download_limit: Option<u32>,
+        rules: Rules,
     ) -> Result<(String, Link), Error> {
         let mut bytes = [0; TOKEN_BYTES];
         getrandom::fill(&mut bytes).expect("the operating system's random number generator works");
@@ -164,11 +270,11 @@ impl Links {
                 tx.execute(
                     concat!(
                         "INSERT INTO drive_links (id, item_id, made_by, token_hash, password_hash, \
-                         note, created_at, expires_at, download_limit)
+                         note, created_at, expires_at, download_limit, kind, review, size_limit)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ",
                         sql_now!(),
                         ", CASE WHEN ?7 IS NULL THEN NULL
-                              ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?7) END, ?8)"
+                              ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?7) END, ?8, ?9, ?10, ?11)"
                     ),
                     (
                         id.as_uuid(),
@@ -177,8 +283,13 @@ impl Links {
                         hash,
                         password_hash,
                         note,
-                        expires.modifier(),
-                        download_limit,
+                        rules.expires.modifier(),
+                        rules.download_limit,
+                        rules.kind.as_str(),
+                        rules.review,
+                        rules
+                            .size_limit
+                            .map(|limit| i64::try_from(limit).unwrap_or(i64::MAX)),
                     ),
                 )?;
                 Ok::<_, Error>(tx.query_row(
@@ -294,7 +405,7 @@ impl Links {
                     |row| {
                         Ok(Opened {
                             link: link_from_row(row)?,
-                            password_hash: row.get(11)?,
+                            password_hash: row.get(14)?,
                         })
                     },
                 )
@@ -354,6 +465,28 @@ impl Links {
             .await
     }
 
+    /// Notes that files arrived through a link. Returns whether its maker
+    /// should hear about it, which they do at most once an hour for each
+    /// link.
+    pub async fn uploaded(&self, id: LinkId) -> Result<bool, Error> {
+        self.db
+            .write(move |tx| {
+                Ok::<_, Error>(
+                    tx.execute(
+                        concat!(
+                            "UPDATE drive_links SET upload_noticed_at = ",
+                            sql_now!(),
+                            " WHERE id = ?1 AND (upload_noticed_at IS NULL
+                                 OR upload_noticed_at < \
+                             strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hours'))"
+                        ),
+                        [id.as_uuid()],
+                    )? > 0,
+                )
+            })
+            .await
+    }
+
     /// Counts a download, if the link has one left. Returns whether it did.
     pub async fn downloaded(&self, id: LinkId) -> Result<bool, Error> {
         self.db
@@ -394,6 +527,11 @@ fn link_from_row(row: &Row<'_>) -> rusqlite::Result<Link> {
         downloads: row.get(8)?,
         opens: row.get(9)?,
         last_opened_at: row.get(10)?,
+        kind: Kind::from_text(&row.get::<_, String>(11)?),
+        review: row.get(12)?,
+        size_limit: row
+            .get::<_, Option<i64>>(13)?
+            .map(|limit| u64::try_from(limit).unwrap_or(0)),
     })
 }
 
@@ -406,6 +544,9 @@ pub(crate) struct LinkView {
     /// Whether the signed-in user may remove it: its maker, the item's
     /// owner, and admins may.
     removable: bool,
+    /// Bytes sent through it that are still kept, for a link that takes
+    /// files.
+    sent: u64,
 }
 
 #[derive(Serialize)]
@@ -423,10 +564,16 @@ impl DriveState {
             .user(link.made_by)
             .await?
             .map_or_else(String::new, |user| user.display_name);
+        let sent = if link.kind.uploads() {
+            self.drops.kept(&self.storage, link.id).await?
+        } else {
+            0
+        };
         Ok(LinkView {
             link,
             made_by_name,
             removable,
+            sent,
         })
     }
 
@@ -466,6 +613,15 @@ pub(crate) struct NewLink {
     download_limit: Option<u32>,
     #[serde(default)]
     note: String,
+    /// What visitors can do: view, upload, or both. Only folders take
+    /// uploads.
+    #[serde(default)]
+    kind: Kind,
+    /// Whether uploads wait for review.
+    #[serde(default)]
+    review: bool,
+    /// How many bytes it takes, for a link that takes uploads.
+    size_limit: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -498,6 +654,27 @@ pub(crate) async fn make_link(
             "A download limit has to be at least 1.",
         ));
     }
+    let is_folder = matches!(item.kind, accordion_core::storage::ItemKind::Folder);
+    if request.kind.uploads() && !is_folder {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Only a link to a folder can take files.",
+        ));
+    }
+    if !request.kind.uploads() && (request.review || request.size_limit.is_some()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Review and a size limit are for links that take files.",
+        ));
+    }
+    if request.size_limit == Some(0) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "A size limit has to be more than 0.",
+        ));
+    }
+    // Downloads don't happen through a link that only takes files.
+    let download_limit = request.download_limit.filter(|_| request.kind.views());
     let password_hash = if request.password.is_empty() {
         None
     } else {
@@ -513,13 +690,19 @@ pub(crate) async fn make_link(
             me.user.id,
             password_hash,
             note,
-            request.expires,
-            request.download_limit,
+            Rules {
+                expires: request.expires,
+                download_limit,
+                kind: request.kind,
+                review: request.review,
+                size_limit: request.size_limit,
+            },
         )
         .await?;
     let event = NewEvent::about(Action::LinkCreated, id, item.owner).details(serde_json::json!({
         "link": link.id,
         "expires": link.expires_at,
+        "kind": link.kind,
     }));
     if let Err(err) = state.events.record(actor(&me), event).await {
         tracing::warn!(%err, "couldn't record a new link in the event log");

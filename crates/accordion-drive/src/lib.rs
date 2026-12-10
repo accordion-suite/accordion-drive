@@ -13,6 +13,7 @@ mod archive;
 mod colors;
 mod dav;
 mod descriptions;
+mod drops;
 mod importer;
 mod link_pages;
 mod links;
@@ -54,6 +55,7 @@ static MIGRATIONS: &[Migration] = &[
     descriptions::MIGRATION,
     settings::CLICK_MIGRATION,
     links::MIGRATION,
+    links::DROP_MIGRATION,
 ];
 
 /// What Drive brings from Google Takeout (decision 34): Google Drive's
@@ -102,6 +104,8 @@ impl Module for Drive {
                 colors: colors::Colors::new(services.db.clone()),
                 descriptions: descriptions::Descriptions::new(services.db.clone()),
                 links: links::Links::new(services.db.clone()),
+                drops: drops::Drops::new(services.db.clone()),
+                live: services.live.clone(),
                 link_origin: services.link_origin,
                 settings: settings::Settings::new(services.db),
                 identity: services.identity,
@@ -138,10 +142,24 @@ impl Module for Drive {
                         ),
                     ],
                     pages: None,
-                    links: Some(link_pages::routes(state)),
+                    links: Some(link_pages::routes(state.clone())),
                 },
                 background: Some(Box::pin(async move {
-                    stopping.wait().await;
+                    // Files sent through links that stopped arriving, or
+                    // whose folder is gone, every hour.
+                    let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
+                    let stopped = stopping.wait();
+                    tokio::pin!(stopped);
+                    loop {
+                        tokio::select! {
+                            () = &mut stopped => break,
+                            _ = hourly.tick() => {
+                                if let Err(err) = state.drops.tidy(&state.storage).await {
+                                    tracing::warn!(%err, "couldn't tidy files sent through links");
+                                }
+                            }
+                        }
+                    }
                     drop(importing);
                 })),
             })
@@ -157,6 +175,8 @@ struct DriveState {
     descriptions: descriptions::Descriptions,
     settings: settings::Settings,
     links: links::Links,
+    drops: drops::Drops,
+    live: accordion_core::live::Live,
     /// Where link pages are, while link sharing is on.
     link_origin: tokio::sync::watch::Receiver<Option<String>>,
     storage: Storage,
