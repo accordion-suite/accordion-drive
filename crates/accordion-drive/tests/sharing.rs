@@ -425,6 +425,12 @@ fn cases() -> Vec<Case> {
             "/items/{}/facts",
             f.photo
         )),
+        // A photo with no words read from it answers "not found", but not
+        // the hidden kind.
+        case!("GET", "/items/{id}/words", Viewer, |f| format!(
+            "/items/{}/words",
+            f.photo
+        )),
         case!("POST", "/items/{id}/restore", OwnerAlone, |f| format!(
             "/items/{}/restore",
             f.trashed

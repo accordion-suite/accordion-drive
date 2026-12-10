@@ -63,6 +63,7 @@ pub(crate) fn routes(state: DriveState) -> Router {
         .route("/items/{id}/convert", post(convert_video))
         .route("/items/{id}/thumbnail", get(thumbnail))
         .route("/items/{id}/facts", get(facts))
+        .route("/items/{id}/words", get(words))
         .route("/items/{id}/restore", post(restore))
         .route("/items/{id}/star", put(star).delete(unstar))
         .route("/items/{id}/color", put(set_color).delete(clear_color))
@@ -1818,6 +1819,10 @@ struct FactsView {
     /// The name of whoever sent it through a link (decision 41).
     #[serde(skip_serializing_if = "Option::is_none")]
     sent_by: Option<String>,
+    /// Whether OCR read words in it, a scan or a picture, which
+    /// `/items/{id}/words` gives for copying (decision 42).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    words: bool,
 }
 
 impl From<Facts> for FactsView {
@@ -1829,6 +1834,7 @@ impl From<Facts> for FactsView {
             pages: facts.pages,
             more_pages: facts.more_pages,
             sent_by: None,
+            words: false,
         }
     }
 }
@@ -1847,7 +1853,40 @@ async fn facts(
     let facts = state.thumbnails.facts(blob.hash).await?;
     let mut view = facts.map(FactsView::from).unwrap_or_default();
     view.sent_by = state.drops.sender_of(id).await?;
+    view.words = state.texts.has_recognized(blob.hash).await?;
     Ok(Json(view))
+}
+
+/// `GET /items/{id}/words`: the words OCR read in a scan or a picture, as
+/// plain text, for copying (decision 42).
+async fn words(
+    State(state): State<DriveState>,
+    Authenticated(me): Authenticated,
+    Path(id): Path<ItemId>,
+) -> Result<Response, ApiError> {
+    let (item, _) = state.reach(me.user.id, id, Access::Viewer).await?;
+    let no_words = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "There are no words read from this file.",
+        )
+    };
+    let ItemKind::File { blob, .. } = item.kind else {
+        return Err(no_words());
+    };
+    let words = state
+        .texts
+        .recognized(blob.hash)
+        .await?
+        .ok_or_else(no_words)?;
+    Ok((
+        [
+            (CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (CACHE_CONTROL, "private, no-store"),
+        ],
+        words,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
