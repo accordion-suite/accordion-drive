@@ -31,7 +31,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -40,8 +40,8 @@ use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::settings::{DriveSettings, NewSettings};
 use crate::{
-    DriveState, activity, archive, colors, descriptions, links, places, sharing, sync, time,
-    transfers,
+    DriveState, activity, archive, colors, descriptions, links, places, sharing, shortcuts, sync,
+    time, transfers,
 };
 
 /// Says where a piece of a resumable upload starts. The name follows the
@@ -117,6 +117,13 @@ pub(crate) fn routes(state: DriveState) -> Router {
             "/items/{id}/access-requests/{user}",
             delete(transfers::decline_request),
         )
+        .route("/items/{id}/shortcuts", get(shortcuts::list))
+        .route("/shortcuts", post(shortcuts::add))
+        .route(
+            "/shortcuts/{id}",
+            patch(shortcuts::change).delete(shortcuts::remove),
+        )
+        .route("/shortcuts/{id}/restore", post(shortcuts::restore))
         .route("/shared", get(sharing::shared_with_me))
         .route("/shared-by-me", get(sharing::shared_by_me))
         .route(

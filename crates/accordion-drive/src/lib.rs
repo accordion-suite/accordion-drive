@@ -19,6 +19,7 @@ mod links;
 mod places;
 mod settings;
 mod sharing;
+mod shortcuts;
 mod stars;
 mod sync;
 pub mod takeout;

@@ -39,6 +39,10 @@ struct Fixture {
     link: String,
     /// A folder Alex offered to Kim, made only for the cases that need it.
     gift: String,
+    /// Alex's shortcut in My Drive to the holiday folder.
+    shortcut: String,
+    /// Alex's shortcut to the private folder, removed.
+    removed_shortcut: String,
 }
 
 fn id(reply: Reply) -> String {
@@ -187,9 +191,36 @@ async fn files(server: &Server, n: usize) -> Fixture {
         .as_str()
         .unwrap()
         .to_owned();
+    let shortcut = id(server
+        .api(
+            alex,
+            "POST",
+            "/shortcuts",
+            Some(json!({ "target": holiday, "folder": top })),
+        )
+        .await);
+    let removed_shortcut = id(server
+        .api(
+            alex,
+            "POST",
+            "/shortcuts",
+            Some(json!({ "target": private, "folder": top })),
+        )
+        .await);
+    let removed = server
+        .api(
+            alex,
+            "DELETE",
+            &format!("/shortcuts/{removed_shortcut}"),
+            None,
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
     Fixture {
         link,
         gift: String::new(),
+        shortcut,
+        removed_shortcut,
         kim: server.kim.id.to_string(),
         lee: server.lee.id.to_string(),
         group,
@@ -512,6 +543,33 @@ fn cases() -> Vec<Case> {
             Manager,
             |f| format!("/items/{}/access-requests/{}", f.holiday, f.lee)
         ),
+        // Shortcuts are only their maker's: here Alex's, in Alex's My Drive.
+        case!("GET", "/items/{id}/shortcuts", Viewer, |f| format!(
+            "/items/{}/shortcuts",
+            f.holiday
+        )),
+        case!(
+            "POST",
+            "/shortcuts",
+            OwnerAlone,
+            |f| "/shortcuts".into(),
+            Some(json!({ "target": f.holiday, "folder": f.top }))
+        ),
+        case!(
+            "PATCH",
+            "/shortcuts/{id}",
+            OwnerAlone,
+            |f| format!("/shortcuts/{}", f.shortcut),
+            Some(json!({ "name": "Trip" }))
+        ),
+        case!("DELETE", "/shortcuts/{id}", OwnerAlone, |f| format!(
+            "/shortcuts/{}",
+            f.shortcut
+        )),
+        case!("POST", "/shortcuts/{id}/restore", OwnerAlone, |f| format!(
+            "/shortcuts/{}/restore",
+            f.removed_shortcut
+        )),
         case!("GET", "/shared", Own, |f| "/shared".into()),
         case!("GET", "/shared-by-me", Own, |f| "/shared-by-me".into()),
         case!("GET", "/trash", Own, |f| "/trash".into()),
@@ -1449,4 +1507,104 @@ async fn ownership_passes_on_and_access_can_be_asked_for() {
     );
     let asked = s.api(&s.alex, "GET", &requests, None).await.json();
     assert_eq!(asked, json!([]));
+}
+
+#[tokio::test]
+async fn shortcuts_lead_to_shared_items_and_stay_when_access_ends() {
+    let s = &start().await;
+    let f = files(s, 30_000).await;
+    let kims_top = id(s.api(&s.kim, "GET", "/top", None).await);
+    let add = |target: String, folder: String| async move {
+        s.api(
+            &s.kim,
+            "POST",
+            "/shortcuts",
+            Some(json!({ "target": target, "folder": folder })),
+        )
+        .await
+    };
+
+    // Kim adds the holiday folder to her My Drive.
+    let added = add(f.holiday.clone(), kims_top.clone()).await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.text());
+    let shortcut = added.json();
+    let shortcut_id = shortcut["id"].as_str().unwrap().to_owned();
+    assert_eq!(shortcut["name"], "Holiday 30000");
+    assert_eq!(shortcut["folder"], true);
+    assert_eq!(shortcut["item"]["access"], "viewer");
+    assert_eq!(shortcut["item"]["owner"], "alex");
+    let listed_at = format!("/items/{kims_top}/shortcuts");
+    let listed = s.api(&s.kim, "GET", &listed_at, None).await.json();
+    assert_eq!(listed[0]["id"], shortcut_id.as_str());
+    // Her folder's items don't include it, so nothing else sees it as an
+    // item.
+    let children = s
+        .api(&s.kim, "GET", &format!("/items/{kims_top}/children"), None)
+        .await
+        .json();
+    assert!(children.as_array().unwrap().is_empty(), "{children}");
+
+    // Only in her own My Drive, and once in each folder.
+    assert_eq!(
+        add(f.photo.clone(), f.holiday.clone()).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        add(f.holiday.clone(), kims_top.clone()).await.status,
+        StatusCode::CONFLICT
+    );
+    assert!(hidden(&add(f.private.clone(), kims_top.clone()).await));
+
+    // Renaming and moving.
+    let path = format!("/shortcuts/{shortcut_id}");
+    let renamed = s
+        .api(&s.kim, "PATCH", &path, Some(json!({ "name": "Trip" })))
+        .await;
+    assert_eq!(renamed.json()["name"], "Trip");
+    let kept = id(s
+        .api(
+            &s.kim,
+            "POST",
+            &format!("/items/{kims_top}/children"),
+            Some(json!({ "name": "Kept" })),
+        )
+        .await);
+    let moved = s
+        .api(&s.kim, "PATCH", &path, Some(json!({ "folder": kept })))
+        .await;
+    assert_eq!(moved.json()["parent"], kept.as_str());
+
+    // Unshared, it stays with its name and without the item.
+    let unshared = s
+        .api(
+            &s.alex,
+            "DELETE",
+            &format!("/items/{}/shares/{}", f.holiday, s.kim.id),
+            None,
+        )
+        .await;
+    assert!(unshared.status.is_success(), "{}", unshared.text());
+    let listed = s
+        .api(&s.kim, "GET", &format!("/items/{kept}/shortcuts"), None)
+        .await
+        .json();
+    assert_eq!(listed[0]["name"], "Trip");
+    assert_eq!(listed[0]["folder"], true);
+    assert_eq!(listed[0]["item"], Value::Null);
+
+    // Removing it, and undoing that.
+    assert_eq!(
+        s.api(&s.kim, "DELETE", &path, None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let listed = s
+        .api(&s.kim, "GET", &format!("/items/{kept}/shortcuts"), None)
+        .await
+        .json();
+    assert!(listed.as_array().unwrap().is_empty());
+    let back = s
+        .api(&s.kim, "POST", &format!("{path}/restore"), None)
+        .await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.text());
+    assert!(hidden(&s.api(&s.alex, "DELETE", &path, None).await));
 }
