@@ -75,7 +75,8 @@ impl Module for Drive {
         "Drive"
     }
 
-    /// Everyone's files, with their earlier versions and the trash.
+    /// Everyone's files, with their earlier versions and the trash. What
+    /// other modules keep beside them, such as mail, is theirs to count.
     fn data_size(&self, services: &Services) -> BoxFuture<Option<u64>> {
         let identity = services.identity.clone();
         let storage = services.storage.clone();
@@ -83,6 +84,9 @@ impl Module for Drive {
             let mut total = 0;
             for member in identity.members().await.ok()? {
                 total += storage.usage(member.user.id).await.ok()?.used;
+                for (_, bytes) in storage.space_by_module(member.user.id).await.ok()? {
+                    total -= bytes.min(total);
+                }
             }
             Some(total)
         })

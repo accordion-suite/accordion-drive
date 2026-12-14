@@ -8,6 +8,7 @@ use accordion_core::db::Database;
 use accordion_core::events::Events;
 use accordion_core::identity::{AppPasswordUse, AuthMethod, Client, Identity, NewUser};
 use accordion_core::live::Live;
+use accordion_core::packs::Packs;
 use accordion_core::storage::Storage;
 use accordion_core::takeout::{self, Imports, Takeout};
 use accordion_core::texts::{self, Texts};
@@ -156,6 +157,8 @@ pub async fn start() -> Server {
                 live,
                 events: events.clone(),
                 link_origin: link_origin_receiver,
+                server_address: watch::channel(None).1,
+                packs: Packs::canned(db.clone(), dir.path()).await.unwrap(),
                 takeout: imports.clone(),
             },
             Stopping::new(stopping),

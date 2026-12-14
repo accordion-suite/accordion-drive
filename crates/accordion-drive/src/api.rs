@@ -8,6 +8,7 @@
 //! names of the folders it's in, starting from the shared folder for items
 //! someone else owns.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -2082,22 +2083,24 @@ async fn usage(
 
 #[derive(Serialize)]
 struct TypeUsageView {
-    /// Which of [`TYPES`] the files are, or null for files of no type.
+    /// Which of [`TYPES`] the files are, or null for files of no type. What
+    /// another module keeps has the module's ID, such as `mail`.
     #[serde(rename = "type")]
-    file_type: Option<&'static str>,
+    file_type: Option<Cow<'static, str>>,
     bytes: u64,
 }
 
 /// `GET /usage/types`: how much space each type of file takes, such as
-/// photos, largest first. Like `/usage`, it counts every version and the
-/// trash, so the types add up to what's used.
+/// photos, largest first. Like `/usage`, it counts every version, the
+/// trash, and what other modules keep, such as mail, so the types add up to
+/// what's used.
 async fn usage_by_type(
     State(state): State<DriveState>,
     Authenticated(me): Authenticated,
 ) -> Result<Json<Vec<TypeUsageView>>, ApiError> {
     let mut by_type: Vec<TypeUsageView> = Vec::new();
     for file in state.storage.space_by_file(me.user.id).await? {
-        let file_type = file_type(&file.name);
+        let file_type = file_type(&file.name).map(Cow::Borrowed);
         match by_type.iter_mut().find(|each| each.file_type == file_type) {
             Some(each) => each.bytes += file.bytes,
             None => by_type.push(TypeUsageView {
@@ -2105,6 +2108,12 @@ async fn usage_by_type(
                 bytes: file.bytes,
             }),
         }
+    }
+    for (module, bytes) in state.storage.space_by_module(me.user.id).await? {
+        by_type.push(TypeUsageView {
+            file_type: Some(module.into()),
+            bytes,
+        });
     }
     // Empty files take no space, so they'd only be a line with nothing in it.
     by_type.retain(|each| each.bytes > 0);

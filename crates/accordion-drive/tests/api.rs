@@ -447,6 +447,18 @@ async fn says_how_much_space_each_type_takes() {
     );
     let usage = server.api(alex, "GET", "/usage", None).await.json();
     assert_eq!(usage["used"], 18);
+
+    // So does what other modules keep, such as mail, under their own name.
+    let kept = server
+        .storage
+        .store_for(alex.id, "mail", "1", &b"A letter"[..], |_, _| {
+            Ok::<_, accordion_core::storage::Error>(())
+        });
+    kept.await.unwrap();
+    let types = server.api(alex, "GET", "/usage/types", None).await.json();
+    assert_eq!(types[1], json!({ "type": "mail", "bytes": 8 }));
+    let usage = server.api(alex, "GET", "/usage", None).await.json();
+    assert_eq!(usage["used"], 26);
 }
 
 #[tokio::test]
