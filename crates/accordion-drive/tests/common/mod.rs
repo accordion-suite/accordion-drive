@@ -158,6 +158,7 @@ pub async fn start() -> Server {
                 events: events.clone(),
                 link_origin: link_origin_receiver,
                 server_address: watch::channel(None).1,
+                internet: std::sync::Arc::new(accordion_module::internet::Offline),
                 packs: Packs::canned(db.clone(), dir.path()).await.unwrap(),
                 takeout: imports.clone(),
             },
